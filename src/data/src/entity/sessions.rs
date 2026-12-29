@@ -48,6 +48,9 @@ pub struct Session {
     /// an [`Acr`] via [`Session::acr`]. Only [`Session::set_mfa`] and the level of a
     /// [`Session::set_authenticated`] ever write it.
     pub acr: i32,
+    /// `true` if this session was authenticated with a passkey that meets the `[webauthn.admin]`
+    /// requirements. Only checked when they are configured. Written together with `acr`.
+    pub admin_attested: bool,
     #[column(parse)]
     pub state: SessionState,
     pub exp: i64,
@@ -60,13 +63,14 @@ impl Debug for Session {
         write!(
             f,
             "Session {{ id: {}(...), csrf_token: {}(...), user_id: {:?}, roles: {:?}, groups: {:?}, \
-        acr: {}, state: {}, exp: {}, last_seen: {}, remote_ip: {:?} }}",
+        acr: {}, admin_attested: {}, state: {}, exp: {}, last_seen: {}, remote_ip: {:?} }}",
             &self.id[..5],
             &self.csrf_token[..5],
             self.user_id,
             self.roles,
             self.groups,
             self.acr,
+            self.admin_attested,
             self.state.as_str(),
             self.exp,
             self.last_seen,
@@ -417,12 +421,13 @@ OFFSET $3"
         let sql = sql!(
             r"
 INSERT INTO
-sessions (id, csrf_token, user_id, roles, groups, acr, state, exp, last_seen, remote_ip)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+sessions (id, csrf_token, user_id, roles, groups, acr, admin_attested, state, exp, last_seen,
+    remote_ip)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 ON CONFLICT(id) DO UPDATE
-SET user_id = $3, roles = $4, groups = $5, acr = $6, state = $7, exp = $8, last_seen = $9,
-    remote_ip = $10
-WHERE sessions.exp > $11"
+SET user_id = $3, roles = $4, groups = $5, acr = $6, admin_attested = $7, state = $8, exp = $9,
+    last_seen = $10, remote_ip = $11
+WHERE sessions.exp > $12"
         );
 
         let rows_affected = if is_hiqlite() {
@@ -436,6 +441,7 @@ WHERE sessions.exp > $11"
                         &self.roles,
                         &self.groups,
                         self.acr,
+                        self.admin_attested,
                         self.state.as_str(),
                         self.exp,
                         self.last_seen,
@@ -454,6 +460,7 @@ WHERE sessions.exp > $11"
                     &self.roles,
                     &self.groups,
                     &self.acr,
+                    &self.admin_attested,
                     &self.state.as_str(),
                     &self.exp,
                     &self.last_seen,
@@ -541,7 +548,12 @@ WHERE sessions.exp > $11"
     }
 
     #[inline]
-    pub async fn set_authenticated(&mut self, user: &User, acr: Acr) -> Result<(), ErrorResponse> {
+    pub async fn set_authenticated(
+        &mut self,
+        user: &User,
+        acr: Acr,
+        admin_attested: bool,
+    ) -> Result<(), ErrorResponse> {
         let now = Timestamp::now().as_second();
         // An expired session must never be resurrected
         if self.exp <= now {
@@ -567,14 +579,16 @@ WHERE sessions.exp > $11"
         // with a weaker authentication MUST downgrade `acr`, because the tokens have to reflect
         // the strength of this authentication, not the strongest one this session ever proved.
         self.acr = acr.as_i32();
+        self.admin_attested = admin_attested;
 
         // This function MUST NOT use `self.upsert()`, because it might insert
         // a new session during a race-condition.
         let sql = sql!(
             r"
 UPDATE sessions
-SET last_seen = $1, state = $2, user_id = $3, roles = $4, groups = $5, acr = $6
-WHERE id = $7 AND exp > $8 AND (state = $9 OR state = $10)"
+SET last_seen = $1, state = $2, user_id = $3, roles = $4, groups = $5, acr = $6,
+    admin_attested = $7
+WHERE id = $8 AND exp > $9 AND (state = $10 OR state = $11)"
         );
 
         let rows_affected = if is_hiqlite() {
@@ -588,6 +602,7 @@ WHERE id = $7 AND exp > $8 AND (state = $9 OR state = $10)"
                         &self.roles,
                         &self.groups,
                         self.acr,
+                        self.admin_attested,
                         &self.id,
                         self.last_seen,
                         SessionState::Init.as_str(),
@@ -605,6 +620,7 @@ WHERE id = $7 AND exp > $8 AND (state = $9 OR state = $10)"
                     &self.roles,
                     &self.groups,
                     &self.acr,
+                    &self.admin_attested,
                     &self.id,
                     &self.last_seen,
                     &SessionState::Init.as_str(),
@@ -644,6 +660,7 @@ impl Session {
             roles: None,
             groups: None,
             acr: 0, // no level until a ceremony authenticates the session
+            admin_attested: false,
             state: SessionState::Init,
             exp: now.add(exp_in).as_second(),
             last_seen: now.as_second(),
@@ -689,6 +706,7 @@ impl Session {
             roles,
             groups,
             acr: 0, // no level until a ceremony authenticates the session
+            admin_attested: false,
             state: SessionState::Init,
             exp,
             last_seen: now.as_second(),
@@ -904,8 +922,9 @@ impl Session {
     }
 
     #[inline]
-    pub async fn set_acr(&mut self, acr: Acr) -> Result<(), ErrorResponse> {
+    pub async fn set_acr(&mut self, acr: Acr, admin_attested: bool) -> Result<(), ErrorResponse> {
         self.acr = acr.as_i32();
+        self.admin_attested = admin_attested;
         self.upsert().await
     }
 

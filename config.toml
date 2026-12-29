@@ -3937,13 +3937,45 @@ optimistic_attestation = true
 # - bluetooth
 # - network
 # - wifi_direct
-# - smart
+# - smart-card
 #
-# Note: `smart` stands for SmartCard. `internal` means "on
-# the same physical device", while `external` requires an
-# independent one.
+# Note: `internal` means "on the same physical device", while
+# `external` requires an independent one.
 #
 # default: not set
 # value type: [String]
 # overwritten by: WEBAUTHN_PK_ATT (`\n` separated values)
 #force_passkey_attachment = ['external', 'nfc', 'wired', 'wireless']
+
+# The `force_passkey_*` values above apply to every user. The values
+# below are only enforced for the access to the Admin UI, in addition
+# to the ones above. They apply to the `rauthy_admin` and to all
+# `rauthy_admin:*` roles, just like `mfa.admin_force_mfa`.
+#
+# An admin can still log in and use the account dashboard with any
+# other allowed login method, for instance to register a new Passkey.
+# The Admin UI is only accessible, if the current session was
+# authenticated with a Passkey that meets these requirements. This is
+# checked during the login. If you change the values, existing
+# sessions keep their access until they expire.
+#
+# If any of these is set, attestation will be requested during each
+# Passkey registration, like with `optimistic_attestation`. Passkeys
+# registered without attestation before cannot be used to access the
+# Admin UI and must be registered again.
+#
+# CAUTION: Make sure that at least one admin has a Passkey which meets
+# the requirements. API Keys are not affected.
+#
+#[webauthn.admin]
+# default: not set
+# overwritten by: WEBAUTHN_ADMIN_PK_CERT_LEVEL
+#force_passkey_cert_level = 'FIDO_CERTIFIED_L2'
+# default: not set
+# value type: [String]
+# overwritten by: WEBAUTHN_ADMIN_PK_PROT (`\n` separated values)
+#force_passkey_protection = ['hardware', 'secure_element']
+# default: not set
+# value type: [String]
+# overwritten by: WEBAUTHN_ADMIN_PK_ATT (`\n` separated values)
+#force_passkey_attachment = ['external', 'nfc', 'wired']

@@ -1552,8 +1552,8 @@ pub async fn sessions(data_before: Vec<Session>) -> Result<(), ErrorResponse> {
     let sql_1 = "DELETE FROM sessions";
     let sql_2 = r"
 INSERT INTO
-sessions (id, csrf_token, user_id, roles, groups, acr, state, exp, last_seen)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)";
+sessions (id, csrf_token, user_id, roles, groups, acr, state, exp, last_seen, admin_attested)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
 
     if is_hiqlite() {
         DB::hql().execute(sql_1, params!()).await?;
@@ -1570,7 +1570,8 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)";
                         b.acr,
                         b.state.as_str(),
                         b.exp,
-                        b.last_seen
+                        b.last_seen,
+                        b.admin_attested
                     ),
                 )
                 .await?;
@@ -1590,6 +1591,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)";
                     &b.state.as_str(),
                     &b.exp,
                     &b.last_seen,
+                    &b.admin_attested,
                 ],
             )
             .await?;

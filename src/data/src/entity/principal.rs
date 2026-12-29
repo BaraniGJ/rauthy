@@ -1,6 +1,6 @@
 use crate::entity::api_keys::{AccessGroup, AccessRights, ApiKey};
 use crate::entity::sessions::{Session, SessionState};
-use crate::rauthy_config::RauthyConfig;
+use crate::rauthy_config::{RauthyConfig, VarsWebauthnAttestation};
 use actix_web::{HttpRequest, web};
 use rauthy_common::constants::{RAUTHY_ADMIN_GROUP_PREFIX, RAUTHY_ADMIN_ROLE};
 use rauthy_error::{ErrorResponse, ErrorResponseType};
@@ -179,7 +179,7 @@ impl Principal {
             ));
         }
 
-        Ok(())
+        self.validate_admin_attestation(&RauthyConfig::get().vars.webauthn.attestation_admin)
     }
 
     /// Cheap authorization gate for endpoints a full admin or a delegated group admin may
@@ -472,6 +472,22 @@ impl Principal {
         }
     }
 
+    /// Validates that the session was authenticated with a passkey that meets the
+    /// `[webauthn.admin]` requirements, if there are any.
+    fn validate_admin_attestation(
+        &self,
+        policy: &VarsWebauthnAttestation,
+    ) -> Result<(), ErrorResponse> {
+        if policy.is_enforced() && !self.session.as_ref().is_some_and(|s| s.admin_attested) {
+            // `MfaRequired` returns a 406, which the Admin UI matches on
+            return Err(ErrorResponse::new(
+                ErrorResponseType::MfaRequired,
+                "Admin access only allowed with a passkey that meets the attestation requirements",
+            ));
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     pub fn has_mfa_active(&self) -> bool {
         self.session.as_ref().is_some_and(Session::is_mfa_completed)
@@ -549,7 +565,7 @@ impl Principal {
             ));
         }
 
-        Ok(())
+        self.validate_admin_attestation(&RauthyConfig::get().vars.webauthn.attestation_admin)
     }
 
     /// Validates an ApiKey OR a valid admin session.
@@ -660,12 +676,35 @@ impl Principal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fido_mds::masks::MdsCertLevel;
+    use std::time::Duration;
 
     fn principal(roles: &[&str]) -> Principal {
         Principal {
             roles: roles.iter().map(ToString::to_string).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_validate_admin_attestation() {
+        let policy = VarsWebauthnAttestation {
+            cert_level: Some(MdsCertLevel::L2),
+            ..Default::default()
+        };
+        let no_policy = VarsWebauthnAttestation::default();
+
+        let mut p = principal(&[RAUTHY_ADMIN_ROLE]);
+        p.session = Some(Session::new(Duration::from_hours(1), None));
+        assert!(p.validate_admin_attestation(&no_policy).is_ok());
+        let err = p.validate_admin_attestation(&policy).unwrap_err();
+        assert_eq!(err.error, ErrorResponseType::MfaRequired);
+
+        p.session.as_mut().unwrap().admin_attested = true;
+        assert!(p.validate_admin_attestation(&policy).is_ok());
+
+        p.session = None;
+        assert!(p.validate_admin_attestation(&policy).is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::entity::users::User;
 use crate::entity::webauthn::aaguid::attested_aaguid;
 use crate::entity::webauthn::ceremony::{RegistrationState, requires_uv};
 use crate::entity::webauthn::passkey::PasskeyEntity;
-use crate::entity::webauthn::{force_mds_attestation, verify_attestation};
+use crate::entity::webauthn::{is_admin_attested, verify_attestation};
 use crate::fido_mds::authenticator::MdsAuthenticator;
 use crate::rauthy_config::RauthyConfig;
 use rauthy_api_types::users::{WebauthnRegFinishRequest, WebauthnRegStartRequest};
@@ -50,7 +50,7 @@ pub async fn reg_start(
     let require_uv =
         requires_uv(user.account_type(), cfg.force_uv) || payload.magic_link_id.is_some();
 
-    let attestation_ca_list = if cfg.optimistic_attestation || force_mds_attestation() {
+    let attestation_ca_list = if cfg.uses_attestation() {
         MdsAuthenticator::get_ca_list().await?
     } else {
         None
@@ -99,12 +99,13 @@ pub async fn reg_start(
     }
 }
 
-/// Finishes the registration ceremony and returns the [`Acr`] level of the registered key.
+/// Finishes the registration ceremony. Returns the [`Acr`] level of the registered key and whether
+/// it meets the `[webauthn.admin]` requirements.
 pub async fn reg_finish(
     id: String,
     payload: WebauthnRegFinishRequest,
     is_new_user: bool,
-) -> Result<Acr, ErrorResponse> {
+) -> Result<(Acr, bool), ErrorResponse> {
     let mut user = User::find(id).await?;
 
     let idx = format!("reg_{:?}_{}", payload.passkey_name, user.id);
@@ -125,7 +126,9 @@ pub async fn reg_finish(
         RegistrationState::AttestedPasskey(_) | RegistrationState::AttestedSecurityKey(_)
     );
 
-    let res = if cfg.optimistic_attestation && with_attestation {
+    // With requirements for admins only, everyone else must still be able to use any passkey.
+    let allow_fallback = cfg.optimistic_attestation || !cfg.attestation.is_enforced();
+    let res = if allow_fallback && with_attestation {
         match reg_state.finish(&RauthyConfig::get().webauthn, &payload.data) {
             Ok(pk) => Ok(pk),
             Err(err) => {
@@ -193,7 +196,7 @@ pub async fn reg_finish(
                 None
             };
 
-            if aaguid.is_none() && force_mds_attestation() {
+            if aaguid.is_none() && cfg.attestation.is_enforced() {
                 // Do NOT update this error message. If you need to, also update the check
                 // in the acc dashboard -> frontend/src/lib/account/AccMFA.svelte
                 // It grabs the `Missing attestation` from it.
@@ -263,7 +266,9 @@ pub async fn reg_finish(
 
             info!(user_id, "New PasskeyEntity saved successfully");
 
-            Acr::from_webauthn(cred.user_verified, aaguid.as_ref().map(|a| &a[..])).await
+            let aaguid = aaguid.as_ref().map(|a| &a[..]);
+            let acr = Acr::from_webauthn(cred.user_verified, aaguid).await?;
+            Ok((acr, is_admin_attested(aaguid).await?))
         }
         Err(err) => {
             error!(?err, "Webauthn Reg Finish");

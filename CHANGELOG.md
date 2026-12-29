@@ -149,8 +149,29 @@ a client secret.
 
 [#2128](https://github.com/sebadob/rauthy/issues/2128)
 
+#### Passkey Attestation for Admins
+
+The new `[webauthn.admin]` section makes it possible to have stricter passkey attestation
+requirements for the Admin UI than for the rest of the users. It accepts the same `force_passkey_*`
+values as `[webauthn]`.
+
+```toml
+[webauthn.admin]
+force_passkey_cert_level = 'FIDO_CERTIFIED_L2'
+force_passkey_protection = ['hardware', 'secure_element']
+```
+
+The requirements are checked where `mfa.admin_force_mfa` is checked as well, and not during the
+login. An admin with a weaker passkey can still log in to the account dashboard and register another
+one, but the Admin UI is only accessible with a session from a passkey that meets them.
+
+[#2167](https://github.com/sebadob/rauthy/pull/2167)
+
 ### Bugfix
 
+- The documented value `smart` for `webauthn.force_passkey_attachment` was rejected at startup. The
+  correct value is `smart-card`.
+  [#2167](https://github.com/sebadob/rauthy/pull/2167)
 - The JWKS of an upstream auth provider was decoded as a whole. A single key of a type or algorithm
   Rauthy does not support, like an `ES256` or `RSA-OAEP` key beside the `RS256` one, made all keys
   unusable and each backchannel logout from that provider failed. Such keys are now skipped, and it

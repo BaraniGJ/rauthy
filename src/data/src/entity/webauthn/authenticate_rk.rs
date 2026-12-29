@@ -6,7 +6,7 @@ use crate::entity::users::User;
 use crate::entity::webauthn::auth_data::{WebauthnAdditionalData, WebauthnData};
 use crate::entity::webauthn::passkey::PasskeyEntity;
 use crate::entity::webauthn::rk_token::ResidentKeyToken;
-use crate::entity::webauthn::verify_attestation;
+use crate::entity::webauthn::{is_admin_attested, verify_attestation};
 use crate::rauthy_config::RauthyConfig;
 use actix_web::HttpRequest;
 use jiff::Timestamp;
@@ -173,7 +173,10 @@ pub async fn auth_finish_discover(
 
             let acr = Acr::from_webauthn(auth_result.user_verified(), pk_entity.aaguid.as_deref())
                 .await?;
-            session.set_authenticated(&user, acr).await?;
+            let admin_attested = is_admin_attested(pk_entity.aaguid.as_deref()).await?;
+            session
+                .set_authenticated(&user, acr, admin_attested)
+                .await?;
             user.save_login_success().await?;
 
             LoginLocation::spawn_background_check(user.clone(), req, browser_id.clone())?;

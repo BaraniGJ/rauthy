@@ -9,7 +9,7 @@ use crate::entity::webauthn::auth_req::{WebauthnLoginReq, WebauthnServiceReq};
 use crate::entity::webauthn::authenticate_rk::auth_finish_discover;
 use crate::entity::webauthn::ceremony::{AuthenticationState, requires_uv};
 use crate::entity::webauthn::passkey::PasskeyEntity;
-use crate::entity::webauthn::{force_mds_attestation, verify_attestation};
+use crate::entity::webauthn::{is_admin_attested, verify_attestation};
 use crate::rauthy_config::RauthyConfig;
 use actix_web::HttpRequest;
 use jiff::Timestamp;
@@ -68,7 +68,7 @@ pub async fn auth_start(
     let user = User::find(user_id).await?;
     let config = &RauthyConfig::get().vars.webauthn;
     let force_uv = requires_uv(user.account_type(), config.force_uv);
-    let force_attestation = force_mds_attestation();
+    let force_attestation = config.attestation.is_enforced();
 
     let pks = {
         let entities = if force_uv {
@@ -214,7 +214,10 @@ pub async fn auth_finish(
                 let acr =
                     Acr::from_webauthn(auth_result.user_verified(), pk_entity.aaguid.as_deref())
                         .await?;
-                session.set_authenticated(&user, acr).await?;
+                let admin_attested = is_admin_attested(pk_entity.aaguid.as_deref()).await?;
+                session
+                    .set_authenticated(&user, acr, admin_attested)
+                    .await?;
                 user.save_login_success().await?;
                 if let Some(pending) = &data.pending_consent {
                     pending.upsert_for_unchanged_client(&user, req).await?;

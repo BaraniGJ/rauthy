@@ -2481,19 +2481,23 @@ pub async fn post_webauthn_reg_finish(
         let id = id.into_inner();
         principal.is_user(&id)?;
 
-        let acr = webauthn::register::reg_finish(id, payload, false).await?;
+        let (acr, admin_attested) = webauthn::register::reg_finish(id, payload, false).await?;
 
         // The registration ceremony is a fresh proof of possession for this very session, and
         // starting it already required an `MfaModToken`. Upgrade the session in place so the user
-        // does not need a logout / login round-trip to satisfy `admin_force_mfa`.
+        // does not need a logout / login round-trip to satisfy `admin_force_mfa` or the
+        // `[webauthn.admin]` requirements.
         //
         // The session lookup is deliberately graceful: the passkey has already been persisted at
         // this point, so a flow that gets here without a session (during an initial account setup,
         // for instance) must never have its successful registration turned into an error.
         if let Some(mut session) = principal.into_inner().session
-            && should_update_acr(&session, acr)
+            && (should_update_acr(&session, acr) || (admin_attested && !session.admin_attested))
         {
-            session.set_acr(acr).await?;
+            // never downgrade what this session has already proven
+            let acr = session.acr().map_or(acr, |current| current.max(acr));
+            let admin_attested = admin_attested || session.admin_attested;
+            session.set_acr(acr, admin_attested).await?;
         }
 
         Ok(HttpResponse::Created().finish())
@@ -3298,6 +3302,7 @@ mod tests {
                 roles: Some(roles.join(",")),
                 groups: None,
                 acr: if is_mfa { 2 } else { 1 },
+                admin_attested: false,
                 state: SessionState::Auth,
                 exp: now + 3600,
                 last_seen: now,

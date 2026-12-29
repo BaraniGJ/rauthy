@@ -826,7 +826,7 @@ pub async fn auth_finish(
                     ));
                 }
 
-                session.set_authenticated(&user, Acr::otp()).await?;
+                session.set_authenticated(&user, Acr::otp(), false).await?;
                 user.save_login_success().await?;
                 if let Some(pending) = &data.pending_consent {
                     pending.upsert_for_unchanged_client(&user, req).await?;

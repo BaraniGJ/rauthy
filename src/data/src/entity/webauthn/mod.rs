@@ -1,6 +1,5 @@
-use crate::fido_mds::masks::{AttachmentHintMask, KeyProtectionMask, MdsCertLevel};
 use crate::fido_mds::mds_entry::MdsEntrySimple;
-use crate::rauthy_config::RauthyConfig;
+use crate::rauthy_config::{RauthyConfig, VarsWebauthnAttestation};
 use rauthy_error::{ErrorResponse, ErrorResponseType};
 use tracing::debug;
 
@@ -14,21 +13,13 @@ pub mod passkey;
 pub mod register;
 pub mod rk_token;
 
-#[inline]
-#[must_use]
-pub(crate) fn force_mds_attestation() -> bool {
-    let config = &RauthyConfig::get().vars.webauthn;
-    config.force_passkey_cert_level.is_some()
-        || config.force_passkey_protection.is_some()
-        || config.force_passkey_attachment.is_some()
-}
-
 async fn verify_attestation(
     aaguid: Option<&[u8]>,
     user_id: &str,
     pk_name: &str,
 ) -> Result<(), ErrorResponse> {
-    if !force_mds_attestation() {
+    let policy = &RauthyConfig::get().vars.webauthn.attestation;
+    if !policy.is_enforced() {
         return Ok(());
     }
 
@@ -45,21 +36,30 @@ async fn verify_attestation(
         ));
     };
     let mds = MdsEntrySimple::find(aaguid).await?;
-    let config = &RauthyConfig::get().vars.webauthn;
 
-    verify_mds_attestation(
-        &mds,
-        config.force_passkey_cert_level.as_ref(),
-        config.force_passkey_protection.as_ref(),
-        config.force_passkey_attachment.as_ref(),
-    )
+    verify_mds_attestation(&mds, policy)
+}
+
+/// Whether the passkey with this `aaguid` meets the `[webauthn.admin]` requirements. Always `false`
+/// if there are none, because the value is only ever used to enforce them.
+///
+/// This is independent of any user or role on purpose. It only describes the passkey, and the
+/// result is checked when the session is used to access the Admin UI.
+async fn is_admin_attested(aaguid: Option<&[u8]>) -> Result<bool, ErrorResponse> {
+    let policy = &RauthyConfig::get().vars.webauthn.attestation_admin;
+    let Some(aaguid) = aaguid else {
+        return Ok(false);
+    };
+    if !policy.is_enforced() {
+        return Ok(false);
+    }
+    let mds = MdsEntrySimple::find(aaguid).await?;
+    Ok(verify_mds_attestation(&mds, policy).is_ok())
 }
 
 pub(crate) fn verify_mds_attestation(
     mds: &MdsEntrySimple,
-    force_passkey_cert_level: Option<&MdsCertLevel>,
-    force_passkey_protection: Option<&KeyProtectionMask>,
-    force_passkey_attachment: Option<&AttachmentHintMask>,
+    policy: &VarsWebauthnAttestation,
 ) -> Result<(), ErrorResponse> {
     debug!("Validating FIDO attestation for {mds}");
 
@@ -67,8 +67,8 @@ pub(crate) fn verify_mds_attestation(
     // proper i18n for the issue. Also, do NOT update the error messages without also updating the
     // ui. It does string matching after the 406 to select the correct message to show.
 
-    if let Some(level) = force_passkey_cert_level
-        && &mds.cert_level < level
+    if let Some(level) = policy.cert_level
+        && mds.cert_level < level
     {
         debug!(
             "FIDO certification level mismatch. Allowed: {} / Found: {}",
@@ -81,8 +81,8 @@ pub(crate) fn verify_mds_attestation(
     }
     // The values reported by the authenticator must be a subset of the allowed ones (see
     // force_passkey_protection in config.toml).
-    if let Some(allowed) = force_passkey_protection
-        && !mds.key_protection.is_subset_of(*allowed)
+    if let Some(allowed) = policy.protection
+        && !mds.key_protection.is_subset_of(allowed)
     {
         debug!(
             "FIDO key protection mismatch. Allowed: {} / Found: {}",
@@ -94,8 +94,8 @@ pub(crate) fn verify_mds_attestation(
         ));
     }
     // Same subset check as above for the attachment hints.
-    if let Some(allowed) = force_passkey_attachment
-        && !mds.attachment_hint.is_subset_of(*allowed)
+    if let Some(allowed) = policy.attachment
+        && !mds.attachment_hint.is_subset_of(allowed)
     {
         debug!(
             "FIDO key attachment mismatch. Allowed: {} / Found: {}",
@@ -115,6 +115,7 @@ mod tests {
     use super::*;
     use crate::fido_mds::masks::{
         AttachmentHint, AttachmentHintMask, AttestationTypeMask, KeyProtection, KeyProtectionMask,
+        MdsCertLevel,
     };
 
     fn mds_entry(
@@ -162,7 +163,10 @@ mod tests {
             att_mask(&[AttachmentHint::Internal]),
             MdsCertLevel::NotCertified,
         );
-        assert_eq!(verify_mds_attestation(&mds, None, None, None), Ok(()));
+        assert_eq!(
+            verify_mds_attestation(&mds, &VarsWebauthnAttestation::default()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -173,7 +177,13 @@ mod tests {
             MdsCertLevel::L1Plus,
         );
         assert_forbidden(
-            verify_mds_attestation(&mds, Some(&MdsCertLevel::L2), None, None),
+            verify_mds_attestation(
+                &mds,
+                &VarsWebauthnAttestation {
+                    cert_level: Some(MdsCertLevel::L2),
+                    ..Default::default()
+                },
+            ),
             "FIDO Authenticator certification level too low",
         );
     }
@@ -187,7 +197,13 @@ mod tests {
                 level,
             );
             assert_eq!(
-                verify_mds_attestation(&mds, Some(&MdsCertLevel::L2), None, None),
+                verify_mds_attestation(
+                    &mds,
+                    &VarsWebauthnAttestation {
+                        cert_level: Some(MdsCertLevel::L2),
+                        ..Default::default()
+                    }
+                ),
                 Ok(())
             );
         }
@@ -207,7 +223,13 @@ mod tests {
             KeyProtection::SecureElement,
         ]);
         assert_eq!(
-            verify_mds_attestation(&mds, None, Some(&allowed), None),
+            verify_mds_attestation(
+                &mds,
+                &VarsWebauthnAttestation {
+                    protection: Some(allowed),
+                    ..Default::default()
+                }
+            ),
             Ok(())
         );
     }
@@ -226,7 +248,13 @@ mod tests {
             KeyProtection::SecureElement,
         ]);
         assert_forbidden(
-            verify_mds_attestation(&mds, None, Some(&allowed), None),
+            verify_mds_attestation(
+                &mds,
+                &VarsWebauthnAttestation {
+                    protection: Some(allowed),
+                    ..Default::default()
+                },
+            ),
             "FIDO Authenticator key protection not allowed",
         );
     }
@@ -242,9 +270,10 @@ mod tests {
         assert_eq!(
             verify_mds_attestation(
                 &mds,
-                None,
-                Some(&prot_mask(&[KeyProtection::Hardware])),
-                None
+                &VarsWebauthnAttestation {
+                    protection: Some(prot_mask(&[KeyProtection::Hardware])),
+                    ..Default::default()
+                }
             ),
             Ok(())
         );
@@ -262,9 +291,10 @@ mod tests {
         assert_forbidden(
             verify_mds_attestation(
                 &mds,
-                None,
-                Some(&prot_mask(&[KeyProtection::Hardware])),
-                None,
+                &VarsWebauthnAttestation {
+                    protection: Some(prot_mask(&[KeyProtection::Hardware])),
+                    ..Default::default()
+                },
             ),
             "FIDO Authenticator key protection not allowed",
         );
@@ -279,7 +309,13 @@ mod tests {
         );
         let allowed = att_mask(&[AttachmentHint::External, AttachmentHint::Wired]);
         assert_eq!(
-            verify_mds_attestation(&mds, None, None, Some(&allowed)),
+            verify_mds_attestation(
+                &mds,
+                &VarsWebauthnAttestation {
+                    attachment: Some(allowed),
+                    ..Default::default()
+                }
+            ),
             Ok(())
         );
     }
@@ -293,7 +329,13 @@ mod tests {
         );
         let allowed = att_mask(&[AttachmentHint::External]);
         assert_forbidden(
-            verify_mds_attestation(&mds, None, None, Some(&allowed)),
+            verify_mds_attestation(
+                &mds,
+                &VarsWebauthnAttestation {
+                    attachment: Some(allowed),
+                    ..Default::default()
+                },
+            ),
             "FIDO Authenticator attachment hint not allowed",
         );
     }
@@ -309,9 +351,11 @@ mod tests {
         assert_forbidden(
             verify_mds_attestation(
                 &mds,
-                Some(&MdsCertLevel::L2),
-                Some(&prot_mask(&[KeyProtection::Hardware])),
-                None,
+                &VarsWebauthnAttestation {
+                    cert_level: Some(MdsCertLevel::L2),
+                    protection: Some(prot_mask(&[KeyProtection::Hardware])),
+                    ..Default::default()
+                },
             ),
             "FIDO Authenticator certification level too low",
         );
